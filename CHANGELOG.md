@@ -1,6 +1,16 @@
 Changelog
 =========
 
+v2.3.1 (2026-12-17)
+----------------------
+- Hardened the credentials cache to scope cached credentials to each connection's full identity provider configuration. The cache now holds up to 256 entries and evicts the least recently used entry when it's full.
+- Behavior change: SQLXML.getSource(SAXSource.class) now rejects XML values that contain a DOCTYPE declaration, as DOMSource already does.
+- Improved the security and reliability of the temporary files the driver creates for large stream parameters set with setCharacterStream, setBinaryStream, or setObject(InputStream).
+- Improved digest authentication by generating the client nonce with a cryptographically secure random number generator.
+- Upgraded jackson-databind and jackson-core in the ZIP distribution to 2.21.4 to address CVE-2026-54513 and CVE-2026-54512.
+- Fixed an issue where IAM connections (jdbc:redshift:iam://) could fail with a Jackson NoClassDefFoundError when the driver came from Maven Central (GitHub issue #162).
+
+
 v2.3.0 (2026-10-12)
 ----------------------
 - Behavior change: Changed Redshift DataSource serialization from Java's default object format to a plain primitive format. If you have DataSource objects stored by an earlier driver version, see the README for migration steps. No changes are needed if you configure connections through JDBC URLs, setter methods, connection properties, or JNDI references.
