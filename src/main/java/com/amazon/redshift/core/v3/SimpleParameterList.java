@@ -55,23 +55,22 @@ class SimpleParameterList implements V3ParameterList {
   
   @Override
   public void registerOutParameter(int index, int sqlType) throws SQLException {
-    if (index < 1 || index > paramValues.length) {
-      throw new RedshiftException(
-          GT.tr("The column index is out of range: {0}, number of columns: {1}.",
-              index, paramValues.length),
-          RedshiftState.INVALID_PARAMETER_VALUE);
-    }
+    checkIndex(index);
 
     flags[index - 1] |= OUT;
   }
 
-  private void bind(int index, Object value, int oid, byte binary) throws SQLException {
+  private void checkIndex(int index) throws SQLException {
     if (index < 1 || index > paramValues.length) {
       throw new RedshiftException(
           GT.tr("The column index is out of range: {0}, number of columns: {1}.",
               index, paramValues.length),
           RedshiftState.INVALID_PARAMETER_VALUE);
     }
+  }
+
+  private void bind(int index, Object value, int oid, byte binary) throws SQLException {
+    checkIndex(index);
 
     --index;
 
@@ -150,6 +149,8 @@ class SimpleParameterList implements V3ParameterList {
 
   @Override
   public void setBytea(int index, InputStream stream) throws SQLException {
+    // Check before StreamWrapper spools the stream, which may write it to a temporary file.
+    checkIndex(index);
     bind(index, new StreamWrapper(stream), Oid.BYTEA, BINARY);
   }
 
@@ -170,6 +171,8 @@ class SimpleParameterList implements V3ParameterList {
   
   @Override
   public void setText(int index, InputStream stream) throws SQLException {
+    // Check before StreamWrapper spools the stream, which may write it to a temporary file.
+    checkIndex(index);
     bind(index, new StreamWrapper(stream), Oid.TEXT, TEXT);
   }
 
