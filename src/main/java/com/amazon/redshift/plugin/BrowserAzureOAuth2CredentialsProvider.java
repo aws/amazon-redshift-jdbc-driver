@@ -4,6 +4,7 @@ import com.amazon.redshift.core.Utils;
 import com.amazon.redshift.util.JsonUtils;
 import com.amazon.redshift.logger.LogLevel;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
 import com.amazon.redshift.plugin.httpserver.RequestHandler;
 import com.amazon.redshift.plugin.httpserver.Server;
 import com.amazon.redshift.plugin.AzureIdpHostUtil;
@@ -42,6 +43,7 @@ import static com.amazon.redshift.plugin.utils.ResponseUtils.findParameter;
  */
 public class BrowserAzureOAuth2CredentialsProvider extends JwtCredentialsProvider
 {
+
     /**
      * Key for setting timeout for IDP response.
      */
@@ -210,6 +212,7 @@ public class BrowserAzureOAuth2CredentialsProvider extends JwtCredentialsProvide
         }
     }
 
+
     /**
      * Overwritten method to grab the field parameters from JDBC connection string. This method calls the base class'
      * addParameter method and adds to it new specific parameters.
@@ -278,10 +281,39 @@ public class BrowserAzureOAuth2CredentialsProvider extends JwtCredentialsProvide
     
     @Override
     public String getPluginSpecificCacheKey() {
-    	return ((m_idp_tenant != null) ? m_idp_tenant : "")
-    					+ ((m_clientId != null) ? m_clientId : "")
-    					;
+    	return CacheKeyEncoder.encode(Arrays.<Object>asList(
+    			m_idp_tenant,
+    			m_clientId,
+    			// The host the partition selects, not the raw value: see requestedIdpHost().
+    			requestedIdpHost(),
+    			// Sent in the token request, so it determines the token that comes back.
+    			m_scope));
     }
+
+    /**
+     * Returns the IdP host the partition actually selects, for use in the cache key.
+     * <p>
+     * {@code idp_partition} is normalized before it is used to choose a host: it is trimmed and
+     * lowercased, and null or empty selects the commercial host. Keying on the raw value would
+     * therefore give unset, {@code ""}, {@code commercial} and {@code COMMERCIAL} four entries
+     * that all issue the same request. An invalid value is kept as-is rather than allowed to
+     * throw, so that building a key never fails; the connection is rejected later, where the
+     * value is validated.
+     *
+     * @return the host this connection will authenticate against, never null.
+     */
+    private String requestedIdpHost()
+    {
+        try
+        {
+            return AzureIdpHostUtil.getIdpHostByPartition(m_idp_partition);
+        }
+        catch (IllegalArgumentException e)
+        {
+            return String.valueOf(m_idp_partition);
+        }
+    }
+
     
 
     /**

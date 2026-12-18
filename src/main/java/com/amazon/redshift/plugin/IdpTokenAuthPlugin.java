@@ -7,6 +7,7 @@ import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.regions.Region;
 import com.amazon.redshift.Driver;
 import com.amazon.redshift.NativeTokenHolder;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
 import com.amazon.redshift.RedshiftProperty;
 import com.amazon.redshift.util.RedshiftProperties;
 import com.amazon.redshift.core.Utils;
@@ -89,6 +90,38 @@ public class IdpTokenAuthPlugin extends CommonCredentialsProvider {
             this.isServerless = isServerless;
             this.accountId = accountId;
         }
+    }
+
+    /**
+     * The token is supplied directly as a connection parameter, so it is what determines the
+     * identity this connection resolves, and it takes part in the cache key along with the
+     * cluster context the token is exchanged against.
+     *
+     * @return the components of this plugin's contribution to the credential cache key
+     */
+    @Override
+    public String getPluginSpecificCacheKey() {
+        // token_type is deliberately absent: it labels the token for the startup packet rather
+        // than determining which token is minted.
+        //
+        // host scopes the exchange, but note it is populated here only when the caller passes
+        // Host as an explicit plugin argument. The Host that NativeAuthPluginHelper derives is
+        // written to the plugin arguments after this provider has already resolved its
+        // credentials, so it is not visible at key-build time on that path.
+        return CacheKeyEncoder.encode(Arrays.<Object>asList(
+                token,
+                accessKeyId,
+                secretAccessKey,
+                sessionToken,
+                endpointUrl,
+                region,
+                // On the identity-enhanced path resolveClusterInfo() derives the cluster or
+                // workgroup from the host and the minted token is scoped to it, so two
+                // connections differing only in the host resolve different tokens. The host is
+                // delivered by the same addParameter pass as every other connection property,
+                // before a key is built from it - checkRequiredParameters() rejects this flow
+                // without it, so it is always present by the time a token is resolved.
+                host));
     }
 
     /**

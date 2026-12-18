@@ -5,11 +5,15 @@ import com.amazon.redshift.INativePlugin;
 import com.amazon.redshift.NativeTokenHolder;
 import com.amazon.redshift.core.IamHelper;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CredentialCache;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
 import com.amazon.redshift.util.RedshiftException;
 
 import java.io.IOException;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -26,8 +30,17 @@ public abstract class JwtCredentialsProvider extends IdpCredentialsProvider impl
     // Optional parameters
     private String m_providerName;
 
-    private static Map<String, NativeTokenHolder> m_cache = new HashMap<String, NativeTokenHolder>();
-    private NativeTokenHolder m_lastRefreshCredentials; // Used when cache is disable.
+    private static final Map<String, NativeTokenHolder> m_cache = CredentialCache.create();
+    /**
+     * The holder produced by the most recent refresh() on this instance.
+     * <p>
+     * Read when the cache is disabled, and as the fallback when the bounded cache
+     * evicts an entry between the store in refresh() and the read back in
+     * getCredentials(). Cleared by getCredentials() once consumed. This is an
+     * instance field on a per-connection provider, so it is never shared between
+     * connections and cannot outlive the connection that created it.
+     */
+    private NativeTokenHolder m_lastRefreshCredentials;
 
     /**
      * The custom log factory class.
@@ -148,7 +161,21 @@ public abstract class JwtCredentialsProvider extends IdpCredentialsProvider impl
       }
 
       if(!m_disableCache) {
-		credentials = m_cache.get(getCacheKey());
+		NativeTokenHolder fromCache = m_cache.get(getCacheKey());
+
+		// The cache is bounded, so another connection can evict this entry between the
+		// lookup that found it and this read. Prefer the cached holder, then what refresh()
+		// produced, and otherwise keep the holder already in hand - on the cache-hit path
+		// refresh() was never called and the holder from the first lookup is still valid, so
+		// discarding it would report a spurious failure.
+		if (fromCache != null) {
+			credentials = fromCache;
+		}
+		else if (m_lastRefreshCredentials != null) {
+			credentials = m_lastRefreshCredentials;
+		}
+
+		m_lastRefreshCredentials = null;
       }
         
 
@@ -183,10 +210,15 @@ public abstract class JwtCredentialsProvider extends IdpCredentialsProvider impl
             NativeTokenHolder credentials = NativeTokenHolder.newInstance(jwt, expiration);
             credentials.setRefresh(true);
             
+            // Recorded either way: when the cache is in use this is the fallback for an entry
+            // evicted between the store below and the read in getCredentials().
+            m_lastRefreshCredentials = credentials;
+
             if(!m_disableCache)
-            	m_cache.put(getCacheKey(), credentials);
-            else
-              m_lastRefreshCredentials = credentials;
+            {
+            	CredentialCache.store(m_cache, getCacheKey(), credentials,
+            			held -> held.isExpired());
+            }
         } 
         catch (Exception e)
         {
@@ -240,11 +272,28 @@ public abstract class JwtCredentialsProvider extends IdpCredentialsProvider impl
     	
     }
     
+    /**
+     * Returns the connection parameters that determine which credentials this provider will
+     * resolve. A cached entry may only be reused by a connection whose components all match.
+     *
+     * @return the credential-determining components, which may contain null entries.
+     */
+    protected List<Object> getCacheKeyComponents()
+    {
+        List<Object> components = new ArrayList<Object>();
+
+        // Names the identity provider the token is presented to, so it selects which
+        // credentials come back.
+        components.add(m_providerName);
+        components.add(m_sslInsecure);
+
+        return components;
+    }
+
     @Override
     public String getCacheKey()
     {
-  		String pluginSpecificKey = getPluginSpecificCacheKey();
-    	
-        return  pluginSpecificKey;
+        return CacheKeyEncoder.encodeProviderKey(this, getCacheKeyComponents(),
+                getPluginSpecificCacheKey());
     }
 }

@@ -53,6 +53,17 @@ public class BasicNativeSamlCredentialsProvider extends BrowserSamlCredentialsPr
 
     /**
      * Optional default constructor.
+     * <p>
+     * This class overrides {@link #getSamlAssertion()} to return the assertion supplied as a
+     * connection property, rather than obtaining one through the parent's interactive flow. The
+     * assertion is therefore what determines the credentials this connection resolves, and it
+     * reaches the cache key through {@link #getPluginSpecificCacheKey()}, as it does in
+     * {@link BasicSamlCredentialsProvider}. Two connections presenting different assertions
+     * consequently do not share a cache entry.
+     * <p>
+     * This class is a template meant to be adapted. An implementation that obtains its
+     * assertion from somewhere other than a connection property should reconsider both
+     * overrides below, since the key would then no longer describe what was presented.
      */
     public BasicNativeSamlCredentialsProvider()
     {
@@ -90,6 +101,21 @@ public class BasicNativeSamlCredentialsProvider extends BrowserSamlCredentialsPr
         {
             samlAssertion = value;
         }
+    }
+
+    /**
+     * The assertion is supplied directly as a connection property rather than obtained through
+     * the browser flow of the parent class, so it is the parameter that determines which
+     * credentials this connection resolves and it has to take part in the credential cache key.
+     * Without this the inherited key would contribute {@code login_url}, which this plugin
+     * never sets.
+     *
+     * @return the SAML assertion, or an empty string if none has been supplied.
+     */
+    @Override
+    public String getPluginSpecificCacheKey()
+    {
+        return samlAssertion == null ? "" : samlAssertion;
     }
 
     /**

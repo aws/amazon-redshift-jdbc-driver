@@ -24,6 +24,7 @@ import org.apache.http.NameValuePair;
 import org.apache.http.client.utils.URIBuilder;
 import java.awt.*;
 import java.io.IOException;
+import java.util.Arrays;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +36,8 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import com.amazon.redshift.NativeTokenHolder;
 import com.amazon.redshift.RedshiftProperty;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
+import com.amazon.redshift.plugin.utils.CredentialCache;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.ssooidc.SsoOidcClient;
 import java.util.regex.Pattern;
@@ -48,7 +51,6 @@ import software.amazon.awssdk.services.ssooidc.model.SlowDownException;
 import software.amazon.awssdk.services.ssooidc.model.SsoOidcException;
 
 import java.util.Date;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Function;
 import static com.amazon.redshift.plugin.utils.ResponseUtils.findParameter;
@@ -238,9 +240,24 @@ public class BrowserIdcAuthPlugin extends CommonCredentialsProvider {
 	 */
 	private String m_idcClientDisplayName = RedshiftProperty.IDC_CLIENT_DISPLAY_NAME.getDefaultValue();
 
-	// Used to cache RegisterClientResponse, which contains clientId and clientSecret. Cache key will be <m_issuer_url>:<m_idc_region>:<m_listen_port>
-	private static final Map<String, RegisterClientResponse> m_register_client_cache = new HashMap<String, RegisterClientResponse>();
+	// Used to cache RegisterClientResponse, which contains clientId and clientSecret. The key
+	// covers every parameter of the registration request, encoded rather than concatenated.
+	private static final Map<String, RegisterClientResponse> m_register_client_cache = CredentialCache.create();
     
+	/**
+	 * The Identity Center instance and region decide which directory authenticates this
+	 * connection, so they determine the token that is resolved and take part in the cache key.
+	 *
+	 * @return the components of this plugin's contribution to the credential cache key
+	 */
+	@Override
+	public String getPluginSpecificCacheKey() {
+		return CacheKeyEncoder.encode(Arrays.<Object>asList(
+				m_issuer_url,
+				m_idc_region,
+				m_idcClientDisplayName));
+	}
+
 	/**
 	 * Overridden method to obtain the auth token from plugin specific implementation
 	 *
@@ -352,6 +369,25 @@ public class BrowserIdcAuthPlugin extends CommonCredentialsProvider {
 	}
 
 	/**
+	 * The key under which a client registration is cached.
+	 * <p>
+	 * The registration cache outlives any one connection, so the key covers every parameter the
+	 * registration request is built from: a registration obtained for one Identity Center
+	 * instance, region, listen port or client name must not be served to a connection asking for
+	 * another. The components are encoded rather than concatenated because an issuer URL
+	 * legitimately contains the ':' that would otherwise separate them.
+	 *
+	 * @return the cache key for this connection's client registration.
+	 */
+	String getRegisterClientCacheKey() {
+		return CacheKeyEncoder.encode(Arrays.<Object>asList(
+				m_issuer_url,
+				m_idc_region,
+				m_listen_port,
+				m_idcClientDisplayName));
+	}
+
+	/**
 	 * Registers a client with IAM Identity Center. This allows clients to initiate authorization code + PKCE flow.
 	 * The output is persisted for reuse through many authentication requests.
 	 *
@@ -359,7 +395,7 @@ public class BrowserIdcAuthPlugin extends CommonCredentialsProvider {
 	 * @throws IOException if an error occurs during the involved API call
 	 */
 	protected RegisterClientResponse getRegisterClientResponse() throws IOException {
-		String registerClientCacheKey = m_issuer_url + ":" + m_idc_region + ":" +  m_listen_port;
+		String registerClientCacheKey = getRegisterClientCacheKey();
 		RegisterClientResponse cachedRegisterClientResponse = m_register_client_cache.get(registerClientCacheKey);
 		if (isCachedRegisterClientResponseValid(cachedRegisterClientResponse)) {
 			if (RedshiftLogger.isEnable()){
@@ -393,7 +429,8 @@ public class BrowserIdcAuthPlugin extends CommonCredentialsProvider {
 				m_log.log(LogLevel.ERROR, ex, "Error: Unexpected register client error;");
 			throw new IOException("IdC registerClient failed : There was an error during the request.", ex);
 		}
-		m_register_client_cache.put(registerClientCacheKey, registerClientResponse);
+		CredentialCache.store(m_register_client_cache, registerClientCacheKey, registerClientResponse,
+				cached -> !isCachedRegisterClientResponseValid(cached));
 		if (RedshiftLogger.isEnable())
 			m_log.logDebug("Cached register client secret expiry is {0}", registerClientResponse.clientSecretExpiresAt());
 		

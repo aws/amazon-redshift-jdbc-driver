@@ -4,6 +4,7 @@ import com.amazon.redshift.core.Utils;
 import com.amazon.redshift.logger.LogLevel;
 import com.amazon.redshift.logger.RedshiftLogger;
 import java.io.IOException;
+import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -35,6 +36,11 @@ public class PingCredentialsProvider extends SamlCredentialsProvider
     private static final String KEY_PARTNER_SPID = "partner_spid";
 
     /**
+     * Used when no partner SpId was supplied. Already in encoded form.
+     */
+    private static final String DEFAULT_PARTNER_SPID = "urn%3Aamazon%3Awebservices";
+
+    /**
      * String to hold value of partner SpId.
      */
     protected String m_partnerSpId;
@@ -52,29 +58,49 @@ public class PingCredentialsProvider extends SamlCredentialsProvider
 
     @Override
     public String getPluginSpecificCacheKey() {
-    	return ((m_partnerSpId != null) ? m_partnerSpId : "")
-    					;
+    	// The value as it is actually requested, so that leaving partner_spid unset and setting
+    	// it to the default do not occupy two entries resolving the same thing.
+    	return getRequestedPartnerSpId();
     }
-    
+
+    /**
+     * Returns the partner SpId as it is placed in the request URL: the AWS default when none was
+     * supplied and encoded otherwise.
+     * <p>
+     * Both the URL and the cache key are built from this, so the key always describes the
+     * request that was actually made. The result is deliberately not written back to
+     * {@code m_partnerSpId}: that field reaches the key through this method, so rewriting it
+     * would encode the value again on every re-authentication by the same instance and make the
+     * key used to store an entry differ from the key used to look it up.
+     *
+     * @return the partner SpId to request, never null.
+     */
+    private String getRequestedPartnerSpId()
+    {
+        if (Utils.isNullOrEmpty(m_partnerSpId))
+        {
+            return DEFAULT_PARTNER_SPID;
+        }
+
+        try
+        {
+            return URLEncoder.encode(m_partnerSpId, "UTF-8");
+        }
+        catch (UnsupportedEncodingException e)
+        {
+            // UTF-8 is required of every Java platform implementation.
+            throw new IllegalStateException("UTF-8 is not available", e);
+        }
+    }
+
     @Override
     protected String getSamlAssertion() throws IOException
     {
         checkRequiredParameters();
 
-        // If no value was specified for m_partnerSpid use the AWS default.
-        if (Utils.isNullOrEmpty(m_partnerSpId))
-        {
-            m_partnerSpId = "urn%3Aamazon%3Awebservices";
-        }
-        else
-        {
-            // Ensure that the string is properly encoded.
-            m_partnerSpId = URLEncoder.encode(m_partnerSpId, "UTF-8");
-        }
-
         String uri = "https://" +
                 m_idpHost + ':' + m_idpPort +
-                "/idp/startSSO.ping?PartnerSpId=" + m_partnerSpId;
+                "/idp/startSSO.ping?PartnerSpId=" + getRequestedPartnerSpId();
         List<NameValuePair> parameters = new ArrayList<NameValuePair>(5);
 
         try (CloseableHttpClient client = getHttpClient()) {

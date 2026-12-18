@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.amazon.redshift.RedshiftProperty;
 import com.amazon.redshift.logger.LogLevel;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
 import com.amazon.redshift.plugin.AzureIdpHostUtil;
 
 import org.apache.commons.codec.binary.Base64;
@@ -23,6 +24,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -156,11 +158,38 @@ public class AzureCredentialsProvider extends SamlCredentialsProvider
 
     @Override
     public String getPluginSpecificCacheKey() {
-    	return ((m_idpTenant != null) ? m_idpTenant : "")
-    					+ ((m_clientId != null) ? m_clientId : "")
-    					+ ((m_clientSecret != null) ? m_clientSecret : "")
-    					;
+    	return CacheKeyEncoder.encode(Arrays.<Object>asList(
+    			m_idpTenant,
+    			m_clientId,
+    			m_clientSecret,
+    			// The host the partition selects, not the raw value: see requestedIdpHost().
+    			requestedIdpHost()));
     }
+
+    /**
+     * Returns the IdP host the partition actually selects, for use in the cache key.
+     * <p>
+     * {@code idp_partition} is normalized before it is used to choose a host: it is trimmed and
+     * lowercased, and null or empty selects the commercial host. Keying on the raw value would
+     * therefore give unset, {@code ""}, {@code commercial} and {@code COMMERCIAL} four entries
+     * that all issue the same request. An invalid value is kept as-is rather than allowed to
+     * throw, so that building a key never fails; the connection is rejected later, where the
+     * value is validated.
+     *
+     * @return the host this connection will authenticate against, never null.
+     */
+    private String requestedIdpHost()
+    {
+        try
+        {
+            return AzureIdpHostUtil.getIdpHostByPartition(m_idpPartition);
+        }
+        catch (IllegalArgumentException e)
+        {
+            return String.valueOf(m_idpPartition);
+        }
+    }
+
     
     /**
      * Method to initiate a POST request to grab the SAML Assertion from Microsoft Azure and convert it to a

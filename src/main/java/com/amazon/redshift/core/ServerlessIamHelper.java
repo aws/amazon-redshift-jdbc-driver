@@ -6,6 +6,7 @@ import java.util.Map;
 
 import com.amazon.redshift.core.IamHelper.CredentialProviderType;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CredentialCache;
 import com.amazon.redshift.plugin.utils.RequestUtils;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkClientException;
@@ -25,7 +26,7 @@ public final class ServerlessIamHelper {
     private RedshiftLogger log;
     private RedshiftServerlessClient client;
 
-    private static Map<String, GetCredentialsResponse> credentialsCache = new HashMap<String, GetCredentialsResponse>();
+    private static final Map<String, GetCredentialsResponse> credentialsCache = CredentialCache.create();
 
     ServerlessIamHelper(RedshiftJDBCSettings settings,
                         RedshiftLogger log,
@@ -70,13 +71,14 @@ public final class ServerlessIamHelper {
 
     synchronized void getCredentialsResult(RedshiftJDBCSettings settings,
                                            CredentialProviderType providerType,
+                                           AwsCredentialsProvider provider,
                                            boolean idpCredentialsRefresh
     ) throws SdkClientException {
         String key = null;
         GetCredentialsResponse credentials = null;
 
         if (!settings.m_iamDisableCache) {
-            key = IamHelper.getCredentialsCacheKey(settings, providerType, true);
+            key = IamHelper.getCredentialsCacheKey(settings, providerType, provider, true);
             credentials = credentialsCache.get(key);
         }
 

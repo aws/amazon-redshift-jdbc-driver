@@ -28,6 +28,7 @@ abstract class IdpCredentialsProvider {
 
   protected static final String KEY_SSL_INSECURE = "ssl_insecure";
   protected boolean m_sslInsecure;
+
   protected static final Pattern IAM_URL_PATTERN = Pattern.compile("^(https)://[-a-zA-Z0-9+&@#/%?=~_!:,.']*[-a-zA-Z0-9+&@#/%=~_']");
   protected static final Pattern IAM_HTTP_URL_PATTERN = Pattern.compile("^(http)://[-a-zA-Z0-9+&@#/%?=~_!:,.']*[-a-zA-Z0-9+&@#/%=~_']");
   protected RedshiftLogger m_log;

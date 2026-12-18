@@ -8,6 +8,8 @@ import com.amazon.redshift.core.IamHelper;
 import com.amazon.redshift.core.Utils;
 import com.amazon.redshift.httpclient.log.IamCustomLogFactory;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
+import com.amazon.redshift.plugin.utils.CredentialCache;
 import com.amazon.redshift.plugin.utils.RequestUtils;
 
 import java.io.ByteArrayInputStream;
@@ -73,8 +75,17 @@ public abstract class SamlCredentialsProvider extends IdpCredentialsProvider imp
     protected Boolean m_disableCache = false;
     protected Boolean m_groupFederation = false;
 
-    private static Map<String, CredentialsHolder> m_cache = new HashMap<String, CredentialsHolder>();
-    private CredentialsHolder m_lastRefreshCredentials; // Used when cache is disable.
+    private static final Map<String, CredentialsHolder> m_cache = CredentialCache.create();
+    /**
+     * The holder produced by the most recent refresh() on this instance.
+     * <p>
+     * Read when the cache is disabled, and as the fallback when the bounded cache
+     * evicts an entry between the store in refresh() and the read back in
+     * getCredentials(). Cleared by getCredentials() once consumed. This is an
+     * instance field on a per-connection provider, so it is never shared between
+     * connections and cannot outlive the connection that created it.
+     */
+    private CredentialsHolder m_lastRefreshCredentials;
 
     /**
      * The custom log factory class.
@@ -252,18 +263,35 @@ public abstract class SamlCredentialsProvider extends IdpCredentialsProvider imp
 
         if(!m_disableCache) {
             // if the SAML response has dbUser argument, it will be picked up at this point.
-            credentials = m_cache.get(getCacheKey());
+            CredentialsHolder fromCache = m_cache.get(getCacheKey());
+
+            // The cache is bounded, so another connection can evict this entry between the
+            // lookup that found it and this read. Prefer the cached holder, then what
+            // refresh() produced, and otherwise keep the holder already in hand - on the
+            // cache-hit path refresh() was never called and the holder from the first lookup
+            // is still valid, so discarding it would report a spurious failure.
+            if (fromCache != null)
+            {
+                credentials = fromCache;
+            }
+            else if (m_lastRefreshCredentials != null)
+            {
+                credentials = m_lastRefreshCredentials;
+            }
+
+            m_lastRefreshCredentials = null;
+        }
+
+        // Checked before the metadata write below, which dereferences it.
+        if (credentials == null)
+        {
+            throw SdkClientException.create("Unable to load AWS credentials from ADFS");
         }
 
         // if dbUser argument has been passed in the connection string, add it to metadata.
         if (!Utils.isNullOrEmpty(m_dbUser))
         {
             credentials.getThisMetadata().setDbUser(this.m_dbUser);
-        }
-
-        if (credentials == null)
-        {
-            throw SdkClientException.create("Unable to load AWS credentials from ADFS");
         }
 
         if(RedshiftLogger.isEnable()) {
@@ -380,8 +408,11 @@ public abstract class SamlCredentialsProvider extends IdpCredentialsProvider imp
             credentials.setMetadata(readMetadata(doc));
             credentials.setRefresh(true);
 
+            m_lastRefreshCredentials = credentials;
+
             if (!m_disableCache) {
-                m_cache.put(getCacheKey(), credentials);
+                CredentialCache.store(m_cache, getCacheKey(), credentials,
+                        held -> held.isExpired());
             } else {
                 m_lastRefreshCredentials = credentials;
             }
@@ -479,11 +510,53 @@ public abstract class SamlCredentialsProvider extends IdpCredentialsProvider imp
         m_groupFederation = groupFederation;
     }
 
+    /**
+     * Returns the connection parameters that determine which credentials this provider will
+     * resolve. A cached entry may only be reused by a connection whose components all match.
+     * <p>
+     * Subclasses that accept additional parameters should override
+     * {@link #getPluginSpecificCacheKey()}, or override this method and append to the list
+     * returned by {@code super.getCacheKeyComponents()}.
+     *
+     * @return the credential-determining components, which may contain null entries.
+     */
+    protected List<Object> getCacheKeyComponents()
+    {
+        List<Object> components = new ArrayList<Object>();
+
+        components.add(m_userName);
+        components.add(m_password);
+        components.add(m_idpHost);
+        components.add(m_idpPort);
+        components.add(m_duration);
+        components.add(m_preferredRole);
+        // Written onto the resolved credential's metadata, so an entry cannot be shared
+        // between connections that ask for different values. It is also what carries dbUser
+        // into the key of the GetClusterCredentials V2 cache, which embeds this key and
+        // otherwise covers only the cluster, workgroup, schema and duration, so without it
+        // that key would not describe the dbUser the request was made for. The V1 key embeds
+        // this key as well, and covers dbUser in its own right.
+        components.add(m_dbUser);
+        // Filters the groups carried in the assertion metadata.
+        components.add(m_dbGroupsFilter);
+        components.add(m_stsEndpoint);
+        components.add(m_region);
+        components.add(m_sslInsecure);
+
+        // Deliberately absent: dbGroups, forceLowercase, autoCreate and groupFederation. None
+        // of them affects which credentials are resolved - they are not part of the
+        // AssumeRoleWithSAML request and are not read back out of the resolved credential - so
+        // including them would only force connections that differ in one of them to
+        // authenticate separately. The cluster-credentials caches key them in their own right.
+
+        return components;
+    }
+
     @Override
     public String getCacheKey()
     {
-        String pluginSpecificKey = getPluginSpecificCacheKey();
-        return m_userName + m_password + m_idpHost + m_idpPort + m_duration + m_preferredRole + pluginSpecificKey;
+        return CacheKeyEncoder.encodeProviderKey(this, getCacheKeyComponents(),
+                getPluginSpecificCacheKey());
     }
 
     private IamMetadata readMetadata(Document doc) throws XPathExpressionException

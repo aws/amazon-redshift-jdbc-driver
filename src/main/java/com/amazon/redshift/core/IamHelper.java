@@ -2,6 +2,8 @@ package com.amazon.redshift.core;
 
 import com.amazon.redshift.CredentialsHolder;
 import com.amazon.redshift.IPlugin;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
+import com.amazon.redshift.plugin.utils.CredentialCache;
 import com.amazon.redshift.RedshiftProperty;
 import com.amazon.redshift.jdbc.RedshiftConnectionImpl;
 import com.amazon.redshift.logger.LogLevel;
@@ -41,6 +43,7 @@ import software.amazon.awssdk.services.redshiftserverless.RedshiftServerlessClie
 import java.net.URI;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -75,8 +78,8 @@ public final class IamHelper extends IdpAuthHelper {
     NONE, PROFILE, IAM_KEYS_WITH_SESSION, IAM_KEYS, PLUGIN
   }
 
-  private static Map<String, GetClusterCredentialsResponse> credentialsCache = new HashMap<String, GetClusterCredentialsResponse>();
-  private static Map<String, GetClusterCredentialsWithIamResponse> credentialsV2Cache = new HashMap<String, GetClusterCredentialsWithIamResponse>();
+  private static final Map<String, GetClusterCredentialsResponse> credentialsCache = CredentialCache.create();
+  private static final Map<String, GetClusterCredentialsWithIamResponse> credentialsV2Cache = CredentialCache.create();
 
   private IamHelper() {
   }
@@ -629,7 +632,7 @@ public final class IamHelper extends IdpAuthHelper {
             log.log(LogLevel.DEBUG, "Call V1 API of GetClusterCredentials");
 
           GetClusterCredentialsResponse result = getClusterCredentialsResult(settings, client, log, providerType,
-                  idpCredentialsRefresh);
+                  credProvider, idpCredentialsRefresh);
 
           settings.m_username = result.dbUser();
           settings.m_password = result.dbPassword();
@@ -653,7 +656,7 @@ public final class IamHelper extends IdpAuthHelper {
           if (RedshiftLogger.isEnable())
             log.log(LogLevel.DEBUG, "Call Serverless V1 API of GetCredentials");
 
-          serverlessIamHelper.getCredentialsResult(settings, providerType, idpCredentialsRefresh);
+          serverlessIamHelper.getCredentialsResult(settings, providerType, credProvider, idpCredentialsRefresh);
 
           break;
 
@@ -866,13 +869,14 @@ public final class IamHelper extends IdpAuthHelper {
           RedshiftClient client,
           RedshiftLogger log,
           CredentialProviderType providerType,
+          AwsCredentialsProvider provider,
           boolean idpCredentialsRefresh) throws SdkClientException {
 
     String key = null;
     GetClusterCredentialsResponse credentials = null;
 
     if (!settings.m_iamDisableCache) {
-      key = getCredentialsCacheKey(settings, providerType, false);
+      key = getCredentialsCacheKey(settings, providerType, provider, false);
       credentials = credentialsCache.get(key);
     }
 
@@ -1117,9 +1121,24 @@ public final class IamHelper extends IdpAuthHelper {
     return credentials;
   }
 
+  /**
+   * Returns the plugin behind this connection, if any.
+   *
+   * @param providerType how the credentials are being obtained.
+   * @param provider     the credentials provider.
+   * @return the plugin, or null when no plugin is in use.
+   */
+  private static IPlugin pluginBehind(CredentialProviderType providerType,
+      AwsCredentialsProvider provider) {
+    if (providerType == CredentialProviderType.PLUGIN && provider instanceof IPlugin) {
+      return (IPlugin) provider;
+    }
+
+    return null;
+  }
+
   static String getCredentialsCacheKey(RedshiftJDBCSettings settings, CredentialProviderType providerType,
-      boolean serverless) {
-    String key;
+      AwsCredentialsProvider provider, boolean serverless) {
     String dbGroups = "";
 
     if (settings.m_dbGroups != null && !settings.m_dbGroups.isEmpty()) {
@@ -1127,25 +1146,65 @@ public final class IamHelper extends IdpAuthHelper {
       dbGroups = String.join(",", settings.m_dbGroups);
     }
 
-    key = ((!serverless) ? settings.m_clusterIdentifier : settings.m_acctId) + ";"
-        + ((serverless && settings.m_workGroup != null) ? settings.m_workGroup : "") + ";"        
-        + (settings.m_dbUser == null ? settings.m_username : settings.m_dbUser) + ";"
-        + (settings.m_Schema == null ? "" : settings.m_Schema) + ";" + dbGroups + ";" + settings.m_autocreate + ";"
-        + settings.m_iamDuration;
+    // The plugin's key describes the credentials this request is made with. It belongs here
+    // because the same database user on the same cluster can be requested with different
+    // plugin credentials, and the results are not interchangeable.
+    String pluginKey = "";
+    IPlugin keyedPlugin = pluginBehind(providerType, provider);
+
+    if (keyedPlugin != null) {
+      pluginKey = keyedPlugin.getCacheKey();
+    }
+
+    // A credentials provider named by the connection but not implementing IPlugin leaves the
+    // provider type NONE, so the key above says nothing about it. The class decides which
+    // credentials are resolved, so two connections naming different classes must not collide.
+    String providerClass =
+        (settings.m_credentialsProvider == null) ? "" : settings.m_credentialsProvider;
+
+    // Encoded rather than joined on a delimiter. Several of these are values the caller
+    // chooses - a schema or database user may itself contain the separator - so a joined key
+    // lets one field absorb its neighbour and two different requests produce one key. Some are
+    // credentials, and the key is held for as long as the driver is loaded.
+    //
+    // m_host and m_isCname take part because the request is scoped by them on the custom domain
+    // path: constructRequestForGetClusterCredentials and the serverless request builder both
+    // send customDomainName(m_host).
+    List<Object> components = new ArrayList<Object>();
+
+    components.add(pluginKey);
+    components.add(providerClass);
+    components.add((!serverless) ? settings.m_clusterIdentifier : settings.m_acctId);
+    components.add((serverless && settings.m_workGroup != null) ? settings.m_workGroup : null);
+    components.add(settings.m_dbUser == null ? settings.m_username : settings.m_dbUser);
+    components.add(settings.m_Schema);
+    components.add(dbGroups);
+    components.add(settings.m_autocreate);
+    components.add(settings.m_iamDuration);
+    components.add(settings.m_host);
+    components.add(settings.m_isCname);
+    // Select the regional endpoint, and with it the partition, that issues and authorizes the
+    // request. A result obtained through one is not valid for a connection pointed at another.
+    // These do not scope the key to an account: that follows from the signing credentials.
+    components.add(settings.m_awsRegion);
+    components.add(settings.m_endpoint);
 
     switch (providerType) {
     case PROFILE: {
-      key += ";" + settings.m_profile;
+      components.add(settings.m_profile);
       break;
     }
 
     case IAM_KEYS_WITH_SESSION: {
-      key += ";" + settings.m_iamAccessKeyID + ";" + settings.m_iamSecretKey + ";" + settings.m_iamSessionToken;
+      components.add(settings.m_iamAccessKeyID);
+      components.add(settings.m_iamSecretKey);
+      components.add(settings.m_iamSessionToken);
       break;
     }
 
     case IAM_KEYS: {
-      key += ";" + settings.m_iamAccessKeyID + ";" + settings.m_iamSecretKey;
+      components.add(settings.m_iamAccessKeyID);
+      components.add(settings.m_iamSecretKey);
       break;
     }
 
@@ -1155,60 +1214,78 @@ public final class IamHelper extends IdpAuthHelper {
 
     } // Switch
 
-    return key;
+    return CacheKeyEncoder.encode(components);
   }
+
 
   static String getCredentialsV2CacheKey(RedshiftJDBCSettings settings, CredentialProviderType providerType,
                                          AwsCredentialsProvider provider, int getClusterCredentialApiType, boolean serverless) {
-    String key = "";
+    // The plugin's key describes the credentials this request is made with, as it does in
+    // getCredentialsCacheKey. The same database on the same cluster can be requested with
+    // different plugin credentials, and the results are not interchangeable.
+    //
+    // No delimiter is needed around it even though getCacheKey() is a public SPI free to return
+    // a value of any length: the encoder length-prefixes each component, so the length rather
+    // than the content fixes the boundary.
+    String pluginKey = "";
+    IPlugin keyedPlugin = pluginBehind(providerType, provider);
 
-    if (providerType == CredentialProviderType.PLUGIN) {
-      // Get IDP key
-      IPlugin plugin = (IPlugin) provider;
-      key = plugin.getCacheKey();
+    if (keyedPlugin != null) {
+      pluginKey = keyedPlugin.getCacheKey();
     }
 
-    // Combine IDP key with V2 API parameters
+    // Encoded rather than joined on a delimiter, for the reasons given in
+    // getCredentialsCacheKey: several of these are values the caller chooses and may themselves
+    // contain the separator, and m_idpToken, m_iamSecretKey and m_iamSessionToken are
+    // credentials that would otherwise sit verbatim in a key held for as long as the driver is
+    // loaded.
+    List<Object> components = new ArrayList<Object>();
 
-    key += (((!serverless) ? settings.m_clusterIdentifier : settings.m_acctId) + ";"
-        + ((serverless && settings.m_workGroup != null) ? settings.m_workGroup : "") + ";"        
-        + (settings.m_Schema == null ? "" : settings.m_Schema) + ";" + settings.m_iamDuration);
+    components.add(pluginKey);
+    components.add((settings.m_credentialsProvider == null) ? "" : settings.m_credentialsProvider);
+    components.add((!serverless) ? settings.m_clusterIdentifier : settings.m_acctId);
+    components.add((serverless && settings.m_workGroup != null) ? settings.m_workGroup : null);
+    components.add(settings.m_Schema);
+    components.add(settings.m_iamDuration);
+    components.add(settings.m_host);
+    components.add(settings.m_isCname);
+    // Select the regional endpoint, and with it the partition, that issues and authorizes the
+    // request. A result obtained through one is not valid for a connection pointed at another.
+    // These do not scope the key to an account: that follows from the signing credentials.
+    components.add(settings.m_awsRegion);
+    components.add(settings.m_endpoint);
 
-    if (getClusterCredentialApiType == GET_CLUSTER_CREDENTIALS_SAML_V2_API) {
-      if (settings.m_preferredRole != null) {
-        key += (settings.m_preferredRole + ";");
-      }
+    // The API type decides which request is sent and therefore which of the parameters below
+    // take part in it, so it belongs in the key in its own right. The parameters themselves are
+    // added unconditionally, with null where the chosen API does not use them, to keep the
+    // component sequence the same shape on every path.
+    components.add(getClusterCredentialApiType);
 
-      if (settings.m_dbGroupsFilter != null) {
-        key += (settings.m_dbGroupsFilter + ";");
-      }
-    } else if (getClusterCredentialApiType == GET_CLUSTER_CREDENTIALS_JWT_V2_API) {
-      if (settings.m_idpToken != null) {
-        key += (settings.m_idpToken + ";");
-      }
+    boolean samlV2 = getClusterCredentialApiType == GET_CLUSTER_CREDENTIALS_SAML_V2_API;
+    boolean jwtV2 = getClusterCredentialApiType == GET_CLUSTER_CREDENTIALS_JWT_V2_API;
 
-      if (settings.m_roleArn != null) {
-        key += (settings.m_roleArn + ";");
-      }
-
-      if (settings.m_roleSessionName != null) {
-        key += (settings.m_roleSessionName + ";");
-      }
-    }
+    components.add(samlV2 ? settings.m_preferredRole : null);
+    components.add(samlV2 ? settings.m_dbGroupsFilter : null);
+    components.add(jwtV2 ? settings.m_idpToken : null);
+    components.add(jwtV2 ? settings.m_roleArn : null);
+    components.add(jwtV2 ? settings.m_roleSessionName : null);
 
     switch (providerType) {
     case PROFILE: {
-      key += ";" + settings.m_profile;
+      components.add(settings.m_profile);
       break;
     }
 
     case IAM_KEYS_WITH_SESSION: {
-      key += ";" + settings.m_iamAccessKeyID + ";" + settings.m_iamSecretKey + ";" + settings.m_iamSessionToken;
+      components.add(settings.m_iamAccessKeyID);
+      components.add(settings.m_iamSecretKey);
+      components.add(settings.m_iamSessionToken);
       break;
     }
 
     case IAM_KEYS: {
-      key += ";" + settings.m_iamAccessKeyID + ";" + settings.m_iamSecretKey;
+      components.add(settings.m_iamAccessKeyID);
+      components.add(settings.m_iamSecretKey);
       break;
     }
 
@@ -1218,8 +1295,9 @@ public final class IamHelper extends IdpAuthHelper {
 
     } // Switch
 
-    return key;
+    return CacheKeyEncoder.encode(components);
   }
+
 
   private static int findTypeOfGetClusterCredentialsAPI(RedshiftJDBCSettings settings) {
 

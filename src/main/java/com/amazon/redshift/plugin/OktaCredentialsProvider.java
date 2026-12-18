@@ -3,12 +3,15 @@ package com.amazon.redshift.plugin;
 import com.amazon.redshift.core.Utils;
 import com.amazon.redshift.logger.LogLevel;
 import com.amazon.redshift.logger.RedshiftLogger;
+import com.amazon.redshift.plugin.utils.CacheKeyEncoder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.io.StringWriter;
+import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.http.StatusLine;
@@ -27,6 +30,9 @@ public class OktaCredentialsProvider extends SamlCredentialsProvider
 {
     private static final String KEY_APP_URL = "app_id";
     private static final String KEY_APP_NAME = "app_name";
+
+    /** Used when no app_name was supplied. */
+    private static final String DEFAULT_APP_NAME = "amazon_aws";
 
     protected String m_app_id;
     protected String m_app_name;
@@ -47,9 +53,41 @@ public class OktaCredentialsProvider extends SamlCredentialsProvider
     
     @Override
     public String getPluginSpecificCacheKey() {
-    	return ((m_app_id != null) ? m_app_id : "")
-    					+ ((m_app_name != null) ? m_app_name : "")
-    					;
+    	return CacheKeyEncoder.encode(Arrays.<Object>asList(
+    			m_app_id,
+    			// The value as it is actually requested, so that leaving app_name unset and
+    			// setting it to the default do not occupy two entries resolving the same thing.
+    			getRequestedAppName()));
+    }
+
+    /**
+     * Returns the app name as it is placed in the request URL: defaulted when none was supplied
+     * and encoded otherwise.
+     * <p>
+     * Both the URL and the cache key are built from this, so the key always describes the
+     * request that was actually made. The result is deliberately not written back to
+     * {@code m_app_name}: that field reaches the key through this method, so rewriting it would
+     * encode the value again on every re-authentication by the same instance and make the key
+     * used to store an entry differ from the key used to look it up.
+     *
+     * @return the app name to request, never null.
+     */
+    private String getRequestedAppName()
+    {
+        if (Utils.isNullOrEmpty(m_app_name))
+        {
+            return DEFAULT_APP_NAME;
+        }
+
+        try
+        {
+            return URLEncoder.encode(m_app_name, "UTF-8");
+        }
+        catch (UnsupportedEncodingException e)
+        {
+            // UTF-8 is required of every Java platform implementation.
+            throw new IllegalStateException("UTF-8 is not available", e);
+        }
     }
     
 
@@ -132,18 +170,7 @@ public class OktaCredentialsProvider extends SamlCredentialsProvider
      */
     private String handleSamlAssertion(CloseableHttpClient httpClient, String oktaSessionToken) throws IOException
     {
-        // If no value was specified for m_app_name, use the current default.
-        if (Utils.isNullOrEmpty(m_app_name))
-        {
-            m_app_name = "amazon_aws";
-        }
-        else
-        {
-            // Ensure that the string is properly encoded.
-            m_app_name = URLEncoder.encode(m_app_name, "UTF-8");
-        }
-        
-        String oktaAWSAppUrl = "https://" + m_idpHost + "/home/" + m_app_name + "/" + m_app_id;
+        String oktaAWSAppUrl = "https://" + m_idpHost + "/home/" + getRequestedAppName() + "/" + m_app_id;
         String oktaAWSAppUrlWithToken = oktaAWSAppUrl + "?onetimetoken=" + oktaSessionToken;
         
         if (RedshiftLogger.isEnable())

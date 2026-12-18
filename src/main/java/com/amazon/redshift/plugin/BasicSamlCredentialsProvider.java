@@ -91,6 +91,20 @@ public class BasicSamlCredentialsProvider extends SamlCredentialsProvider
     }
 
     /**
+     * The assertion is supplied directly as a connection property rather than fetched from an
+     * IdP, so it is the parameter that determines which credentials this connection resolves.
+     * It therefore has to take part in the credential cache key: two connections presenting
+     * different assertions must not share a cache entry.
+     *
+     * @return the SAML assertion, or an empty string if none has been supplied.
+     */
+    @Override
+    public String getPluginSpecificCacheKey()
+    {
+        return samlAssertion == null ? "" : samlAssertion;
+    }
+
+    /**
      * This method needs to return the SAML assertion string returned by the specific SAML provider
      * being used for this implementation. How you get this string will depend on the specific SAML
      * provider you are using.
