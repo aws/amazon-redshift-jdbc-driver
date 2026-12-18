@@ -37,9 +37,9 @@ import com.amazon.redshift.util.ServerErrorMessage;
 
 import java.io.IOException;
 import java.net.ConnectException;
+import java.security.SecureRandom;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -76,6 +76,18 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
   private static final int AUTH_REQ_DIGEST = 13;
   private static final int AUTH_REQ_IDP = 14; /* Redshift Native IDP Integration */
   
+  /*
+   * Length in bytes of the client nonce sent with AUTH_REQ_DIGEST. The nonce is
+   * length-prefixed on the wire, so the driver chooses this.
+   */
+  private static final int CLIENT_NONCE_LENGTH = 16;
+
+  /*
+   * Source of the client nonce, which must be unpredictable. Shared because
+   * SecureRandom is thread-safe.
+   */
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
   private static final int AUTH_DIGEST_SHA256 = 0;
   private static final int AUTH_DIGEST_SCRYPT = 1;
   private static final int AUTH_DIGEST_ARGON2 = 2;
@@ -742,8 +754,8 @@ public class ConnectionFactoryImpl extends ConnectionFactory {
               int serverNonceLen = pgStream.receiveInteger4();
               byte[] serverNonce = pgStream.receive(serverNonceLen);
               
-              String dateTimeString = Long.toString(new Date().getTime());
-              byte[] clientNonce = dateTimeString.getBytes();                
+              byte[] clientNonce = new byte[CLIENT_NONCE_LENGTH];
+              SECURE_RANDOM.nextBytes(clientNonce);
               
               if(RedshiftLogger.isEnable()) {
                 logger.log(LogLevel.DEBUG, " <=BE AuthenticationReqDigest: Algo:" + algo);
