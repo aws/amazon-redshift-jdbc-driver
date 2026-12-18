@@ -31,10 +31,13 @@ dependencies {
     }
     
     implementation 'org.apache.httpcomponents:httpclient:4.5.14'
-    implementation 'com.fasterxml.jackson.core:jackson-databind:2.16.0'
-    implementation 'com.fasterxml.jackson.core:jackson-core:2.16.0'
-    implementation 'com.fasterxml.jackson.core:jackson-annotations:2.16.0'
-    implementation 'com.fasterxml.jackson.dataformat:jackson-dataformat-cbor:2.16.0'
+    // Keep in step with jackson.version / jackson.annotations.version in pom.xml.
+    // jackson-annotations releases on its own cadence, so its version trails the
+    // others.
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.21.4'
+    implementation 'com.fasterxml.jackson.core:jackson-core:2.21.4'
+    implementation 'com.fasterxml.jackson.core:jackson-annotations:2.21'
+    implementation 'com.fasterxml.jackson.dataformat:jackson-dataformat-cbor:2.21.4'
     implementation 'commons-codec:commons-codec:1.15'
     implementation 'org.jsoup:jsoup:1.16.1'
 
